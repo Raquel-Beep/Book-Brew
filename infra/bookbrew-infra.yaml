@@ -1,0 +1,598 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Book & Brew - infraestrutura completa do projeto (VPC, ALB, EC2, RDS PostgreSQL com pgvector
+  e n8n). O Learner Lab bloqueia o CloudFront: o ALB entrega o frontend e a API. Feito para o AWS Academy Learner Lab: nao cria funcoes IAM e usa o
+  perfil de instancia LabInstanceProfile. O codigo vem do GitHub na inicializacao das instancias.
+  O parametro Camadas permite subir so parte do ambiente para praticar uma frente.
+
+Parameters:
+  Camadas:
+    Type: String
+    Default: completo
+    AllowedValues: [rede, rede-banco, rede-banco-computacao, completo]
+    Description: >-
+      O que criar. rede = VPC, sub-redes, NAT e Security Groups (pre-requisito da Frente 2).
+      rede-banco = rede + RDS (pre-requisito da Frente 3). rede-banco-computacao = + n8n e
+      as duas APIs, sem ALB (pre-requisito da Frente 4). completo = tudo
+      (testes e apresentacao).
+  RepoUrl:
+    Type: String
+    Default: https://github.com/Raquel-Beep/Book-Brew.git
+    Description: Repositorio publico com o codigo da aplicacao.
+  RepoBranch:
+    Type: String
+    Default: master
+  GeminiKeyParameter:
+    Type: String
+    Default: /bookbrew/gemini-api-key
+    Description: Nome do parametro SecureString (Parameter Store) com a chave da Gemini API.
+  DbPasswordParameter:
+    Type: String
+    Default: /bookbrew/db-password
+    Description: Nome do parametro SecureString (Parameter Store) com a senha do banco.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t4g.micro, db.t3.micro]
+    Description: Se o laboratorio recusar db.t4g.micro, use db.t3.micro.
+  DbEngineVersion:
+    Type: String
+    Default: '15'
+    Description: Versao do PostgreSQL no RDS (15 = versao minor padrao da AWS).
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil de instancia ja existente no Learner Lab (carrega a LabRole).
+  N8nImage:
+    Type: String
+    Default: n8nio/n8n:latest
+  GeminiModel:
+    Type: String
+    Default: gemini-3.5-flash-lite
+    Description: Modelo de geracao usado pelo n8n. O gemini-2.5-flash do repositorio foi descontinuado para chaves novas, e no plano gratuito cada modelo flash tem limite de 20 requisicoes por dia; a versao lite tem cota maior.
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+    Description: Ubuntu Server 22.04 LTS mais recente (nao alterar).
+
+Conditions:
+  TemBanco: !Not [!Equals [!Ref Camadas, rede]]
+  TemComputacao: !Or [!Equals [!Ref Camadas, rede-banco-computacao], !Equals [!Ref Camadas, completo]]
+  TemBorda: !Equals [!Ref Camadas, completo]
+
+Resources:
+  # ---------------------------------------------------------------- Rede
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: bookbrew-vpc}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: bookbrew-igw}]
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: bookbrew-public-1}]
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: bookbrew-public-2}]
+  AppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: bookbrew-private-app-1}]
+  AppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: bookbrew-private-app-2}]
+  DbSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: bookbrew-private-db-1}]
+  DbSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: bookbrew-private-db-2}]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: bookbrew-rt-public}]
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnet1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet1, RouteTableId: !Ref PublicRouteTable}
+  PublicSubnet2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet2, RouteTableId: !Ref PublicRouteTable}
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: bookbrew-nat-eip}]
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags: [{Key: Name, Value: bookbrew-nat}]
+
+  # As sub-redes de aplicacao saem para a internet pelo NAT Gateway.
+  # As sub-redes de dados ficam na tabela principal da VPC, sem rota para a internet.
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: bookbrew-rt-private-app}]
+  AppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  AppSubnet1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnet1, RouteTableId: !Ref AppRouteTable}
+  AppSubnet2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnet2, RouteTableId: !Ref AppRouteTable}
+
+  # ---------------------------------------------------------------- Security Groups
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: bookbrew-sg-alb
+      GroupDescription: Load Balancer - entrada HTTP/HTTPS da internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      SecurityGroupEgress:
+        # regra nula: impede a criacao da saida liberada por padrao
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32, Description: sem saida alem das regras abaixo}
+      Tags: [{Key: Name, Value: sg-alb}]
+  AlbToBackendEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref BackendSecurityGroup
+  AlbToFrontendEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3000
+      ToPort: 3000
+      DestinationSecurityGroupId: !Ref BackendSecurityGroup
+
+  BackendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: bookbrew-sg-backend
+      GroupDescription: Spring Boot API e frontend (nginx) - entrada apenas do sg-alb
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: API Spring Boot}
+        - {IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: frontend React servido pelo nginx}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: 'HTTPS via NAT - Gemini API, GitHub, Parameter Store'}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: 'HTTP via NAT - repositorios de pacotes do Ubuntu'}
+      Tags: [{Key: Name, Value: sg-backend}]
+  BackendToDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref BackendSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DatabaseSecurityGroup
+  BackendToN8nEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref BackendSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5678
+      ToPort: 5678
+      DestinationSecurityGroupId: !Ref N8nSecurityGroup
+
+  N8nSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: bookbrew-sg-n8n
+      GroupDescription: n8n - entrada apenas do sg-backend
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5678, ToPort: 5678, SourceSecurityGroupId: !Ref BackendSecurityGroup}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: 'HTTPS via NAT - Gemini API, GitHub, S3'}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: 'HTTP via NAT - repositorios de pacotes do Ubuntu'}
+      Tags: [{Key: Name, Value: sg-n8n}]
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: bookbrew-sg-database
+      GroupDescription: RDS PostgreSQL - entrada apenas do sg-backend
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref BackendSecurityGroup}
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32, Description: sem saida}
+      Tags: [{Key: Name, Value: sg-database}]
+
+  # ---------------------------------------------------------------- Banco de dados
+  DbSubnetGroup:
+    Condition: TemBanco
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Sub-redes privadas de dados do Book & Brew
+      SubnetIds: [!Ref DbSubnet1, !Ref DbSubnet2]
+  Database:
+    Condition: TemBanco
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: bookbrew-db
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: cafeteria
+      MasterUsername: postgres
+      MasterUserPassword: !Sub '{{resolve:ssm-secure:${DbPasswordParameter}}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MultiAZ: false
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: 03:00-03:30
+      AutoMinorVersionUpgrade: true
+      DeletionProtection: false
+
+  # ---------------------------------------------------------------- Load Balancer
+  LoadBalancer:
+    Condition: TemBorda
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicDefaultRoute
+    Properties:
+      Name: bookbrew-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: '120'}
+  BackendTargetGroup:
+    Condition: TemBorda
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: bookbrew-backend
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      # a API nao tem rota de health check e responde 500 em / (tratador generico de excecoes).
+      # /a%2Fb e recusado pelo Tomcat com 400 antes de chegar a aplicacao: indica que a JVM esta no ar.
+      HealthCheckPath: /a%2Fb
+      Matcher: {HttpCode: '400'}
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+        - {Id: !Ref BackendA, Port: 8080}
+        - {Id: !Ref BackendB, Port: 8080}
+  # o frontend (build do React servido pelo nginx na porta 3000) roda nas mesmas duas instancias da API
+  FrontendTargetGroup:
+    Condition: TemBorda
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: bookbrew-frontend
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 3000
+      TargetType: instance
+      HealthCheckPath: /
+      Matcher: {HttpCode: '200'}
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+        - {Id: !Ref BackendA, Port: 3000}
+        - {Id: !Ref BackendB, Port: 3000}
+  HttpListener:
+    Condition: TemBorda
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref FrontendTargetGroup}
+  ApiListenerRule:
+    Condition: TemBorda
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: ['/api/*']}}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref BackendTargetGroup}
+
+  # ---------------------------------------------------------------- n8n + build do frontend
+  N8nInstance:
+    Condition: TemComputacao
+    Type: AWS::EC2::Instance
+    DependsOn: [AppDefaultRoute, AppSubnet1Association]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.small
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !Ref AppSubnet1
+      SecurityGroupIds: [!Ref N8nSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 15, VolumeType: gp3, Encrypted: true}
+      Tags: [{Key: Name, Value: bookbrew-n8n}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # Log completo em /var/log/bookbrew-bootstrap.log
+            exec > >(tee -a /var/log/bookbrew-bootstrap.log) 2>&1
+            export DEBIAN_FRONTEND=noninteractive
+            export PATH=$PATH:/snap/bin:/usr/local/bin
+            REGION=${AWS::Region}
+            echo "== [1/3] pacotes =="
+            for i in $(seq 1 30); do apt-get update -y && break; sleep 10; done
+            apt-get install -y docker.io git jq curl unzip
+            snap install aws-cli --classic || { curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscli.zip && unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install; }
+            systemctl enable --now docker
+
+            echo "== [2/3] codigo e segredos =="
+            GEMINI_KEY=$(aws ssm get-parameter --region $REGION --name '${GeminiKeyParameter}' --with-decryption --query Parameter.Value --output text)
+            git clone --depth 1 --branch '${RepoBranch}' '${RepoUrl}' /opt/bookbrew
+            # a chave da Gemini entra no workflow aqui; no repositorio ela fica em branco
+            jq --arg k "$GEMINI_KEY" '(.nodes[] | select(.name=="Chamar Gemini") | .parameters.queryParameters.parameters[] | select(.name=="key") | .value) = $k' \
+              /opt/bookbrew/cafeteria-api/n8n-workflow.json > /opt/n8n-workflow.json
+            # troca o modelo de geracao pelo informado no parametro GeminiModel
+            sed -i "s#models/gemini-[a-z0-9.-]*:generateContent#models/${GeminiModel}:generateContent#" /opt/n8n-workflow.json
+            chmod 600 /opt/n8n-workflow.json
+
+            echo "== [3/3] n8n =="
+            docker volume create n8n_data
+            docker run -d --name n8n --restart unless-stopped -p 5678:5678 \
+              -e GENERIC_TIMEZONE=America/Sao_Paulo -e TZ=America/Sao_Paulo \
+              -e N8N_SECURE_COOKIE=false -e N8N_DIAGNOSTICS_ENABLED=false \
+              -v n8n_data:/home/node/.n8n '${N8nImage}'
+            for i in $(seq 1 60); do curl -sf http://localhost:5678/healthz >/dev/null && break; sleep 5; done
+            docker cp /opt/n8n-workflow.json n8n:/tmp/workflow.json
+            docker exec -u root n8n chown node:node /tmp/workflow.json
+            docker exec -u node n8n n8n import:workflow --input=/tmp/workflow.json
+            WF_ID=$(docker exec -u node n8n n8n list:workflow | grep 'Book & Brew Chatbot' | head -1 | cut -d'|' -f1)
+            [ -z "$WF_ID" ] && WF_ID=$(jq -r .id /opt/n8n-workflow.json)
+            echo "workflow importado com id $WF_ID"
+            # n8n 2.x usa publish:workflow; versoes anteriores usam update:workflow
+            docker exec -u node n8n n8n publish:workflow --id="$WF_ID" || docker exec -u node n8n n8n update:workflow --id="$WF_ID" --active=true
+            docker exec -u root n8n rm -f /tmp/workflow.json
+            docker restart n8n
+            for i in $(seq 1 60); do curl -sf http://localhost:5678/healthz >/dev/null && break; sleep 5; done
+            sleep 10
+            curl -s -o /dev/null -w "teste do webhook do n8n: HTTP %{http_code}\n" -X POST http://localhost:5678/webhook/pergunta \
+              -H 'Content-Type: application/json' -d '{"pergunta":"Ola","contexto":[]}'
+
+            echo "== bootstrap do n8n concluido =="
+          - {}
+
+  # ---------------------------------------------------------------- Backend (duas zonas)
+  BackendLaunchTemplate:
+    Condition: TemComputacao
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-backend'
+      LaunchTemplateData:
+        ImageId: !Ref UbuntuAmi
+        InstanceType: t3.small
+        IamInstanceProfile: {Name: !Ref InstanceProfileName}
+        SecurityGroupIds: [!Ref BackendSecurityGroup]
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Log completo em /var/log/bookbrew-bootstrap.log
+              exec > >(tee -a /var/log/bookbrew-bootstrap.log) 2>&1
+              export DEBIAN_FRONTEND=noninteractive
+              export PATH=$PATH:/snap/bin:/usr/local/bin
+              REGION=${AWS::Region}
+              DB_HOST=${Database.Endpoint.Address}
+              N8N_IP=${N8nInstance.PrivateIp}
+              # origem liberada no CORS: o endereco do ALB ou, sem borda, o Vite local
+              SITE_ORIGIN='${SiteOrigin}'
+              COM_FRONTEND='${ComFrontend}'
+              echo "== [1/5] pacotes =="
+              for i in $(seq 1 30); do apt-get update -y && break; sleep 10; done
+              apt-get install -y docker.io git jq curl unzip postgresql-client
+              snap install aws-cli --classic || { curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscli.zip && unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install; }
+              systemctl enable --now docker
+
+              echo "== [2/5] codigo e segredos =="
+              GEMINI_KEY=$(aws ssm get-parameter --region $REGION --name '${GeminiKeyParameter}' --with-decryption --query Parameter.Value --output text)
+              DB_PASS=$(aws ssm get-parameter --region $REGION --name '${DbPasswordParameter}' --with-decryption --query Parameter.Value --output text)
+              git clone --depth 1 --branch '${RepoBranch}' '${RepoUrl}' /opt/bookbrew
+
+              echo "== [3/5] banco: extensao pgvector, tabela e documentos =="
+              export PGPASSWORD="$DB_PASS" PGSSLMODE=require
+              SQL_DIR=/opt/bookbrew/cafeteria-api/src/main/resources
+              # a trava garante que so uma das duas instancias carregue os dados
+              cat > /tmp/init.sql <<SQL
+              SELECT pg_advisory_lock(20261009);
+              CREATE EXTENSION IF NOT EXISTS vector;
+              \i $SQL_DIR/schema.sql
+              SELECT count(*) = 0 AS vazio FROM documentos \gset
+              \if :vazio
+              \i $SQL_DIR/data.sql
+              \echo BOOKBREW_SEEDED
+              \endif
+              SQL
+              INIT_OUT=$(psql -h "$DB_HOST" -U postgres -d cafeteria -v ON_ERROR_STOP=1 -f /tmp/init.sql 2>&1)
+              echo "$INIT_OUT"
+
+              if [ "$COM_FRONTEND" = "sim" ]; then
+                echo "== [3b/5] frontend: build do React e nginx na porta 3000 =="
+                cd /opt/bookbrew/cafeteria
+                # o chat chama a API pelo mesmo endereco do site (o ALB encaminha /api/* para a porta 8080)
+                sed -i "s#http://localhost:8080/api/chat#/api/chat#" src/components/Chat/Chat.jsx
+                docker run --rm -v /opt/bookbrew/cafeteria:/app -w /app node:22-slim sh -c "npm ci --no-audit --no-fund && npm run build"
+                cat > /opt/bookbrew-nginx.conf <<'NGINX'
+              server {
+                listen 80;
+                root /usr/share/nginx/html;
+                location / { try_files $uri $uri/ /index.html; }
+              }
+              NGINX
+                docker run -d --name bookbrew-web --restart unless-stopped -p 3000:80 \
+                  -v /opt/bookbrew/cafeteria/dist:/usr/share/nginx/html:ro \
+                  -v /opt/bookbrew-nginx.conf:/etc/nginx/conf.d/default.conf:ro nginx:alpine
+                cd /
+              fi
+
+              echo "== [4/5] imagem Docker do backend =="
+              cat > /opt/bookbrew/cafeteria-api/Dockerfile <<'DOCKERFILE'
+              FROM maven:3.9-eclipse-temurin-17 AS build
+              WORKDIR /app
+              COPY pom.xml .
+              COPY src ./src
+              RUN mvn -q -B -DskipTests package
+              FROM eclipse-temurin:17-jre
+              COPY --from=build /app/target/*.jar /app/app.jar
+              EXPOSE 8080
+              ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+              DOCKERFILE
+              docker build -t bookbrew-api /opt/bookbrew/cafeteria-api
+
+              # a instancia que nao carregou os dados espera a outra terminar de gerar os embeddings
+              if ! echo "$INIT_OUT" | grep -q BOOKBREW_SEEDED; then
+                for i in $(seq 1 60); do
+                  PEND=$(psql -h "$DB_HOST" -U postgres -d cafeteria -tA -c "SELECT count(*) FROM documentos WHERE embedding IS NULL")
+                  [ "$PEND" = "0" ] && break
+                  sleep 10
+                done
+              fi
+
+              echo "== [5/5] sobe a API =="
+              jq -cn --arg url "jdbc:postgresql://$DB_HOST:5432/cafeteria" --arg pw "$DB_PASS" --arg key "$GEMINI_KEY" \
+                --arg n8n "http://$N8N_IP:5678/webhook/pergunta" --arg cors "$SITE_ORIGIN" \
+                '{"spring.datasource.url":$url,"spring.datasource.username":"postgres","spring.datasource.password":$pw,"gemini.api-key":$key,"n8n.webhook.url":$n8n,"app.cors.allowed-origin":$cors}' \
+                > /opt/bookbrew-api.json
+              echo "SPRING_APPLICATION_JSON=$(cat /opt/bookbrew-api.json)" > /opt/bookbrew-api.env
+              chmod 600 /opt/bookbrew-api.json /opt/bookbrew-api.env
+              docker run -d --name bookbrew-api --restart unless-stopped -p 8080:8080 \
+                --env-file /opt/bookbrew-api.env -e JAVA_TOOL_OPTIONS=-Xmx768m bookbrew-api
+              for i in $(seq 1 60); do
+                CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/)
+                [ "$CODE" != "000" ] && break
+                sleep 5
+              done
+              echo "API respondendo com HTTP $CODE"
+              echo "== bootstrap do backend concluido =="
+            - SiteOrigin: !If [TemBorda, !Sub 'http://${LoadBalancer.DNSName}', 'http://localhost:5173']
+              ComFrontend: !If [TemBorda, 'sim', 'nao']
+
+  BackendA:
+    Condition: TemComputacao
+    Type: AWS::EC2::Instance
+    DependsOn: [AppDefaultRoute, AppSubnet1Association]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref BackendLaunchTemplate
+        Version: !GetAtt BackendLaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref AppSubnet1
+      Tags: [{Key: Name, Value: bookbrew-backend-a}]
+  BackendB:
+    Condition: TemComputacao
+    Type: AWS::EC2::Instance
+    DependsOn: [AppDefaultRoute, AppSubnet2Association]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref BackendLaunchTemplate
+        Version: !GetAtt BackendLaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref AppSubnet2
+      Tags: [{Key: Name, Value: bookbrew-backend-b}]
+
+Outputs:
+  CamadasCriadas:
+    Description: Camadas criadas nesta stack
+    Value: !Ref Camadas
+  VpcId:
+    Value: !Ref Vpc
+  SiteUrl:
+    Condition: TemBorda
+    Description: Endereco da aplicacao (frontend e API, pelo ALB)
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+  LoadBalancerDns:
+    Condition: TemBorda
+    Description: Endereco publico do ALB (alvo dos testes de porta)
+    Value: !GetAtt LoadBalancer.DNSName
+  DatabaseEndpoint:
+    Condition: TemBanco
+    Value: !GetAtt Database.Endpoint.Address
+  N8nPrivateIp:
+    Condition: TemComputacao
+    Value: !GetAtt N8nInstance.PrivateIp
+  BackendAId:
+    Condition: TemComputacao
+    Description: Instancias que a Frente 4 coloca no Target Group
+    Value: !Ref BackendA
+  BackendBId:
+    Condition: TemComputacao
+    Value: !Ref BackendB
