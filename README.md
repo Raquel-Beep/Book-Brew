@@ -238,6 +238,79 @@ Clique no ícone de chat (canto inferior direito) e faça perguntas como:
 | **Raquel** | Página biblioteca do gato, requisição GET com API pública  | [GitHub](https://github.com/Raquel-Beep) | [LinkedIn](https://www.linkedin.com/in/raquel-taveira-02668423b/) |
 | **Vitória** | Página nosso refúgio, requisição POST com MockAPI | [GitHub](https://github.com/vitoriazanchet) | [LinkedIn](https://www.linkedin.com/in/vitoria-zanchet) |
 
+## ☁️ Implantação na AWS
+
+A aplicação foi hospedada na AWS no projeto da disciplina **Projeto de Infraestrutura e Arquiteturas para Suporte às Aplicações** (UNISUAM, Análise e Desenvolvimento de Sistemas, 2026). A pasta `infra/` reúne o que foi usado nessa implantação:
+
+| Arquivo | O que é |
+|---|---|
+| `infra/bookbrew-infra.yaml` | Template do AWS CloudFormation. Cria a rede, o banco, as instâncias e o balanceador, e implanta a aplicação a partir deste repositório |
+| `infra/testes.sh` | Funções de teste para o AWS CloudShell: funcionais, de segurança, de carga e de disponibilidade |
+| `infra/dash.sh` | Cria o painel de métricas `BookBrew` no AWS CloudWatch |
+
+### Arquitetura na AWS
+
+- Região `us-east-1`, com duas zonas de disponibilidade
+- **Application Load Balancer** público (HTTP, porta 80): `/api/*` vai para a API Spring Boot (porta 8080) e as demais rotas vão para o frontend React, servido por nginx (porta 3000)
+- **Duas instâncias EC2** `t3.small`, uma por zona, com a API e o frontend em Docker
+- **Uma instância EC2** `t3.small` com o n8n em Docker
+- **RDS PostgreSQL 15** (`db.t4g.micro`) com pgvector, em sub-rede privada
+- Chave da Gemini API e senha do banco no **Parameter Store**, como `SecureString`
+- Modelo de geração do chat definido pelo parâmetro `GeminiModel` do template (padrão: `gemini-3.5-flash-lite`)
+
+O template foi feito para o AWS Academy Learner Lab: usa o perfil `LabInstanceProfile` e não cria CloudFront, que é bloqueado nesse ambiente.
+
+### Como implantar
+
+Os comandos rodam no AWS CloudShell, na região `us-east-1`, depois de enviar para ele os três arquivos da pasta `infra/`.
+
+1. Gravar os segredos no Parameter Store:
+
+```bash
+read -s -p 'Chave da Gemini: ' K; echo
+aws ssm put-parameter --name /bookbrew/gemini-api-key --type SecureString --value "$K" --overwrite
+aws ssm put-parameter --name /bookbrew/db-password --type SecureString --value "$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+```
+
+2. Criar a stack (cerca de 10 minutos) e aguardar:
+
+```bash
+aws cloudformation create-stack --stack-name bookbrew --template-body file://bookbrew-infra.yaml
+aws cloudformation wait stack-create-complete --stack-name bookbrew && echo PRONTA
+```
+
+3. Carregar os testes e ver o endereço do site:
+
+```bash
+source testes.sh
+echo $SITE
+```
+
+4. Executar os testes:
+
+```bash
+seguranca            # portas do ALB e exposição das instâncias e do banco
+funcionais           # site, chat e validação de entrada
+bash dash.sh         # painel no CloudWatch
+carga 50 20 site     # 50 usuários simultâneos, 20 requisições cada
+disponibilidade      # para uma instância da API e verifica o site
+```
+
+5. Apagar tudo ao terminar. O ambiente gera custo enquanto a stack existe:
+
+```bash
+aws cloudformation delete-stack --stack-name bookbrew
+aws cloudformation wait stack-delete-complete --stack-name bookbrew && echo STACK_APAGADA
+```
+
+### Equipe da implantação na AWS
+
+| Nome | Frente |
+|---|---|
+| **Mayara Frazão Jeremias** | Rede e segurança |
+| **Raquel Taveira Alves Rocha** | Banco de dados e segredos |
+| **Gabriel Borges dos Santos Cassimiro** | Computação e aplicação |
+| **Maria Clara de Oliveira Bastos** | Borda, frontend e monitoramento |
 ---
 
 ## 📄 Licença
